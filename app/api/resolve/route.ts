@@ -6,6 +6,7 @@ import {
   decodeHtmlEntities,
   isAllowedMediaUrl,
   parseInstagramUrl,
+  shortcodeToMediaId,
   type MediaItem,
   type ResolveResponse,
 } from "@/lib/instagram";
@@ -30,17 +31,68 @@ interface ExtractionCandidate {
   thumbnail: string | null;
   mediaItems: MediaItem[];
   source: "graphql" | "embed" | "page" | "proxy" | "json" | "stories" | "ytdlp";
+  /** True when parsed from authoritative structured media JSON (not a single og:image fallback). */
+  isComplete?: boolean;
 }
 
 function getOptionalCookie(): string | undefined {
-  const raw = process.env.INSTAGRAM_COOKIE?.trim();
+  let raw = process.env.INSTAGRAM_COOKIE?.trim();
   if (!raw) return undefined;
+
+  // Strip accidental surrounding quotes or leading "Cookie:" header label
+  if (
+    (raw.startsWith('"') && raw.endsWith('"')) ||
+    (raw.startsWith("'") && raw.endsWith("'"))
+  ) {
+    raw = raw.slice(1, -1).trim();
+  }
+  raw = raw.replace(/^cookie:\s*/i, "").trim();
+  if (!raw) return undefined;
+
   // Allow pasting either a full cookie string ("sessionid=...; ds_user_id=...")
   // or just the raw sessionid value itself.
-  if (!raw.includes("=")) {
-    return `sessionid=${raw}`;
+  let cookie = raw.includes("=") ? raw : `sessionid=${raw}`;
+
+  // Automatically include ds_user_id derived from the sessionid prefix when missing
+  if (!/(?:^|;\s*)ds_user_id=/i.test(cookie)) {
+    const sessionId = extractCookieValue(cookie, "sessionid");
+    if (sessionId) {
+      const decoded = decodeURIComponent(sessionId);
+      const userIdPrefix = decoded.split(":")[0];
+      if (/^\d{3,24}$/.test(userIdPrefix)) {
+        cookie = `${cookie}; ds_user_id=${userIdPrefix}`;
+      }
+    }
   }
-  return raw;
+
+  return cookie;
+}
+
+function extractCookieValue(cookie: string | undefined, name: string): string | null {
+  if (!cookie) return null;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = cookie.match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]+)`, "i"));
+  return match?.[1]?.trim() || null;
+}
+
+function pickBetterCandidate(
+  current: ExtractionCandidate | null,
+  next: ExtractionCandidate
+): ExtractionCandidate {
+  if (!current) return next;
+  if (next.isComplete && !current.isComplete) {
+    // Only prefer complete over incomplete if it has at least as many items
+    if (next.mediaItems.length >= current.mediaItems.length) return next;
+  }
+  if (next.mediaItems.length > current.mediaItems.length) return next;
+  if (
+    next.mediaItems.length === current.mediaItems.length &&
+    next.isComplete &&
+    !current.isComplete
+  ) {
+    return next;
+  }
+  return current;
 }
 
 function dedupeMedia(items: MediaItem[]): MediaItem[] {
@@ -141,7 +193,12 @@ function extractAllMediaFromHtml(html: string): { items: MediaItem[]; thumbnail:
     }
   }
 
-  for (const ogImg of extractMetaContents(html, "og:image")) {
+  for (const ogImg of [
+    ...extractMetaContents(html, "og:image:secure_url"),
+    ...extractMetaContents(html, "og:image"),
+    ...extractMetaContents(html, "twitter:image"),
+    ...extractMetaContents(html, "twitter:image:src"),
+  ]) {
     if (isAllowedMediaUrl(ogImg)) {
       images.push({ url: ogImg, type: "image", label: "Photo (JPG)" });
     }
@@ -188,87 +245,194 @@ function extractAllMediaFromHtml(html: string): { items: MediaItem[]; thumbnail:
 }
 
 /**
- * Extracts embedded carousel JSON (edge_sidecar_to_children) from embed/captioned HTML.
+ * Reads a balanced JSON value ({...} or [...]) starting at startIdx.
  */
-function tryParseEmbeddedSidecarJson(html: string, shortcode: string): ExtractionCandidate | null {
-  // Pattern 1: __additionalDataLoaded('extra', {...}) or gql_data inside script
-  const gqlMarkers = [
-    /"gql_data":(\{[\s\S]*?\})\s*,\s*"has_/,
-    /"xdt_shortcode_media":(\{[\s\S]*?\})\s*[,}]/,
-  ];
+function extractBalancedJson(
+  text: string,
+  startIdx: number,
+  openChar: "{" | "[",
+  closeChar: "}" | "]",
+  maxLen = 500_000
+): string | null {
+  if (text[startIdx] !== openChar) return null;
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  const limit = Math.min(text.length, startIdx + maxLen);
 
-  // Better approach: find balanced JSON object starting after "shortcode_media":
-  const keyPatterns = ['"shortcode_media":', '"xdt_shortcode_media":', '\\"shortcode_media\\":'];
-  for (const key of keyPatterns) {
-    const idx = html.indexOf(key);
-    if (idx === -1) continue;
-
-    let raw = html.slice(idx + key.length);
-    const isEscaped = key.startsWith('\\"');
-    if (isEscaped) {
-      raw = raw.replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  for (let i = startIdx; i < limit; i++) {
+    const ch = text[i];
+    if (escape) {
+      escape = false;
+      continue;
     }
-
-    if (!raw.startsWith("{")) continue;
-
-    let depth = 0;
-    let inString = false;
-    let escape = false;
-    let endIdx = -1;
-
-    for (let i = 0; i < Math.min(raw.length, 400_000); i++) {
-      const ch = raw[i];
-      if (escape) {
-        escape = false;
-        continue;
+    if (ch === "\\") {
+      escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === openChar) depth++;
+    if (ch === closeChar) {
+      depth--;
+      if (depth === 0) {
+        return text.slice(startIdx, i + 1);
       }
-      if (ch === "\\") {
-        escape = true;
-        continue;
+    }
+  }
+  return null;
+}
+
+/**
+ * Reads a double-quoted JSON string literal starting at the opening quote index and decodes it.
+ */
+function extractJsonStringLiteral(text: string, startIdx: number, maxLen = 500_000): string | null {
+  if (text[startIdx] !== '"') return null;
+  let escape = false;
+  const limit = Math.min(text.length, startIdx + maxLen);
+  for (let i = startIdx + 1; i < limit; i++) {
+    const ch = text[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      try {
+        return JSON.parse(text.slice(startIdx, i + 1)) as string;
+      } catch {
+        return null;
       }
-      if (ch === '"') {
-        inString = !inString;
-        continue;
-      }
-      if (inString) continue;
-      if (ch === "{") depth++;
-      if (ch === "}") {
-        depth--;
-        if (depth === 0) {
-          endIdx = i;
-          break;
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts embedded carousel JSON (contextJSON, shortcode_media, xdt_shortcode_media,
+ * edge_sidecar_to_children, or carousel_media) from Instagram HTML.
+ */
+function tryParseEmbeddedSidecarJson(
+  html: string,
+  shortcode: string,
+  source: ExtractionCandidate["source"] = "embed"
+): ExtractionCandidate | null {
+  let best: ExtractionCandidate | null = null;
+
+  // 1. Instagram /embed/captioned/ stores full post & carousel data inside "contextJSON":"{...}"
+  const contextKey = '"contextJSON":';
+  let searchPos = 0;
+  while (true) {
+    const idx = html.indexOf(contextKey, searchPos);
+    if (idx === -1) break;
+    searchPos = idx + contextKey.length;
+    const after = html.slice(searchPos).trimStart();
+    const offset = html.length - after.length;
+    if (html[offset] === '"') {
+      const decodedStr = extractJsonStringLiteral(html, offset);
+      if (decodedStr && decodedStr.startsWith("{")) {
+        try {
+          const parsedCtx = JSON.parse(decodedStr) as Record<string, unknown>;
+          const gqlData = parsedCtx.gql_data as Record<string, unknown> | undefined;
+          const media = (gqlData?.shortcode_media ??
+            gqlData?.xdt_shortcode_media ??
+            parsedCtx.shortcode_media ??
+            parsedCtx.xdt_shortcode_media) as Record<string, unknown> | undefined;
+          if (media) {
+            const candidate = parseMediaObject(media, shortcode, source);
+            if (candidate) {
+              best = pickBetterCandidate(best, candidate);
+              if (best.mediaItems.length > 1) return best;
+            }
+          }
+        } catch {
+          // Continue scanning
         }
       }
     }
+  }
 
-    if (endIdx > 0) {
+  // 2. Balanced JSON objects for shortcode_media / xdt_shortcode_media (both raw and escaped)
+  const keyPatterns = [
+    '"shortcode_media":',
+    '"xdt_shortcode_media":',
+    '\\"shortcode_media\\":',
+    '\\"xdt_shortcode_media\\":',
+  ];
+  for (const key of keyPatterns) {
+    let pos = 0;
+    while (true) {
+      const idx = html.indexOf(key, pos);
+      if (idx === -1) break;
+      pos = idx + key.length;
+
+      let rawSlice = html.slice(pos, pos + 450_000);
+      const isEscaped = key.startsWith('\\"');
+      if (isEscaped) {
+        // Safely unescape the JSON-encoded chunk without breaking nested quotes where possible
+        const rawJsonStr = extractJsonStringLiteral(`"${rawSlice}`, 0, 450_000);
+        if (rawJsonStr) {
+          rawSlice = rawJsonStr;
+        } else {
+          rawSlice = rawSlice.replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+        }
+      }
+
+      const trimmed = rawSlice.trimStart();
+      if (!trimmed.startsWith("{")) continue;
+
+      const balanced = extractBalancedJson(trimmed, 0, "{", "}");
+      if (!balanced) continue;
+
       try {
-        const parsed = JSON.parse(raw.slice(0, endIdx + 1)) as Record<string, unknown>;
-        const candidate = parseMediaObject(parsed, shortcode, "embed");
-        if (candidate) return candidate;
+        const parsed = JSON.parse(balanced) as Record<string, unknown>;
+        const candidate = parseMediaObject(parsed, shortcode, source);
+        if (candidate) {
+          best = pickBetterCandidate(best, candidate);
+          if (best.mediaItems.length > 1) return best;
+        }
       } catch {
-        // Fallback to next marker
+        // Try next match
       }
     }
   }
 
-  for (const marker of gqlMarkers) {
-    const m = html.match(marker);
-    if (!m?.[1]) continue;
-    try {
-      const obj = JSON.parse(m[1]) as Record<string, unknown>;
-      const media = (obj.shortcode_media ?? obj.xdt_shortcode_media ?? obj) as Record<
-        string,
-        unknown
-      >;
-      const candidate = parseMediaObject(media, shortcode, "embed");
-      if (candidate) return candidate;
-    } catch {
-      // ignore
+  // 3. Direct edge_sidecar_to_children object or carousel_media array inside scripts
+  const sidecarKeys = [
+    { key: '"edge_sidecar_to_children":', open: "{" as const, close: "}" as const, wrap: "edge_sidecar_to_children" },
+    { key: '"carousel_media":', open: "[" as const, close: "]" as const, wrap: "carousel_media" },
+  ];
+  for (const spec of sidecarKeys) {
+    let pos = 0;
+    while (true) {
+      const idx = html.indexOf(spec.key, pos);
+      if (idx === -1) break;
+      pos = idx + spec.key.length;
+      const trimmed = html.slice(pos).trimStart();
+      const offset = html.length - trimmed.length;
+      const balanced = extractBalancedJson(html, offset, spec.open, spec.close);
+      if (!balanced) continue;
+      try {
+        const parsed = JSON.parse(balanced) as unknown;
+        const synthetic: Record<string, unknown> = { [spec.wrap]: parsed };
+        const candidate = parseMediaObject(synthetic, shortcode, source);
+        if (candidate && candidate.mediaItems.length > 0) {
+          best = pickBetterCandidate(best, candidate);
+          if (best.mediaItems.length > 1) return best;
+        }
+      } catch {
+        // Continue scanning
+      }
     }
   }
 
-  return null;
+  return best;
 }
 
 async function fetchWithTimeout(
@@ -467,6 +631,7 @@ function parseMediaObject(
         thumbnail: thumbnail ?? deduped[0].thumbnail ?? null,
         mediaItems: deduped,
         source,
+        isComplete: true,
       };
     }
   }
@@ -519,6 +684,7 @@ function parseMediaObject(
         thumbnail: thumbnail ?? deduped[0].thumbnail ?? null,
         mediaItems: deduped,
         source,
+        isComplete: true,
       };
     }
   }
@@ -560,6 +726,7 @@ function parseMediaObject(
         },
       ],
       source,
+      isComplete: true,
     };
   }
 
@@ -580,123 +747,267 @@ function parseMediaObject(
         },
       ],
       source,
+      isComplete: true,
     };
   }
 
   return null;
 }
 
+interface StoriesExtractionResult {
+  candidate: ExtractionCandidate | null;
+  failureReason?: "no_cookie" | "auth_failed" | "no_stories" | "rate_limited" | "error";
+  status?: number;
+}
+
+function buildCookieHeaders(cookie: string, referer = "https://www.instagram.com/"): Record<string, string> {
+  const csrfToken = extractCookieValue(cookie, "csrftoken") || "RVDUooU5MYsBbS1CNN3CzVAuEP8oHB52";
+  return {
+    "User-Agent": DESKTOP_UA,
+    "X-IG-App-ID": IG_APP_IDS[1],
+    "X-ASBD-ID": "129477",
+    "X-CSRFToken": csrfToken,
+    "X-Requested-With": "XMLHttpRequest",
+    Origin: "https://www.instagram.com",
+    Referer: referer,
+    Cookie: cookie,
+    Accept: "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+  };
+}
+
+function parseStoryItems(
+  rawItems: Array<Record<string, unknown>>,
+  storyId?: string
+): MediaItem[] {
+  const targetItems = storyId
+    ? rawItems.filter((it) => String(it.pk) === storyId || String(it.id).startsWith(storyId))
+    : rawItems;
+  const list = targetItems.length > 0 ? targetItems : rawItems;
+
+  const mediaItems: MediaItem[] = [];
+  list.forEach((it, idx) => {
+    const vid = pickBestCandidate(
+      Array.isArray(it.video_versions)
+        ? (it.video_versions as Array<Record<string, unknown>>)
+        : undefined
+    );
+    const img = pickBestCandidate(
+      (it.image_versions2 as Record<string, unknown> | undefined)?.candidates as
+        | Array<Record<string, unknown>>
+        | undefined
+    );
+    if (vid) {
+      mediaItems.push({
+        url: vid.url,
+        type: "video",
+        label: `Story ${idx + 1} · Video`,
+        width: vid.width,
+        height: vid.height,
+        thumbnail: img?.url,
+      });
+    } else if (img) {
+      mediaItems.push({
+        url: img.url,
+        type: "image",
+        label: `Story ${idx + 1} · Photo`,
+        width: img.width,
+        height: img.height,
+        thumbnail: img.url,
+      });
+    }
+  });
+
+  return dedupeMedia(mediaItems);
+}
+
 /**
- * Strategy for Instagram Stories (requires INSTAGRAM_COOKIE for Meta's private stories API).
+ * Resolves an Instagram username to its numeric user ID via web_profile_info or profile HTML fallback.
+ */
+async function resolveUserId(
+  username: string,
+  cookie: string
+): Promise<{ userId: string | null; status?: number }> {
+  let lastStatus: number | undefined;
+
+  try {
+    const profileRes = await fetchWithTimeout(
+      `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
+      { headers: buildCookieHeaders(cookie, `https://www.instagram.com/${username}/`) },
+      8000
+    );
+    lastStatus = profileRes.status;
+    if (profileRes.ok) {
+      const profileJson = (await profileRes.json()) as Record<string, unknown>;
+      const userId = ((profileJson.data as Record<string, unknown> | undefined)?.user as
+        | Record<string, unknown>
+        | undefined)?.id;
+      if (typeof userId === "string" || typeof userId === "number") {
+        return { userId: String(userId), status: profileRes.status };
+      }
+    }
+  } catch {
+    // Fall through to HTML lookup
+  }
+
+  // Fallback: fetch profile HTML and read profile_id / profilePage_<ID>
+  try {
+    const htmlRes = await fetchWithTimeout(
+      `https://www.instagram.com/${encodeURIComponent(username)}/`,
+      {
+        headers: {
+          "User-Agent": DESKTOP_UA,
+          Cookie: cookie,
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+        redirect: "follow",
+      },
+      8000
+    );
+    if (htmlRes.ok) {
+      const html = await htmlRes.text();
+      const idMatch =
+        html.match(/"profile_id":"(\d{3,24})"/) ||
+        html.match(/"profilePage_(\d{3,24})"/) ||
+        html.match(/instagram:\/\/user\?username=[^"'&]+&amp;id=(\d{3,24})/i) ||
+        html.match(/"user_id":"(\d{3,24})"/);
+      if (idMatch?.[1]) {
+        return { userId: idMatch[1], status: htmlRes.status };
+      }
+    } else if (!lastStatus) {
+      lastStatus = htmlRes.status;
+    }
+  } catch {
+    // ignore
+  }
+
+  return { userId: null, status: lastStatus };
+}
+
+/**
+ * Strategy for Instagram Stories & Highlights.
+ * Returns structured failure reason so the UI never tells users to add INSTAGRAM_COOKIE when it is already set.
  */
 async function tryStoriesExtraction(
   storyUsername: string | undefined,
   storyId: string | undefined,
   normalizedUrl: string
-): Promise<ExtractionCandidate | null> {
+): Promise<StoriesExtractionResult> {
   const cookie = getOptionalCookie();
 
-  // If authenticated cookie is present, use Instagram's Web Reels Media API
-  if (cookie && storyUsername && storyUsername !== "highlights") {
-    try {
-      const profileRes = await fetchWithTimeout(
-        `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(storyUsername)}`,
-        {
-          headers: {
-            "User-Agent": DESKTOP_UA,
-            "X-IG-App-ID": IG_APP_IDS[1],
-            Cookie: cookie,
-            Accept: "application/json",
-          },
-        },
-        8000
-      );
+  if (cookie) {
+    let sawAuthError = false;
+    let sawRateLimit = false;
+    let lastStatus: number | undefined;
+    const isHighlight = storyUsername === "highlights" && Boolean(storyId);
 
-      if (profileRes.ok) {
-        const profileJson = (await profileRes.json()) as Record<string, unknown>;
-        const userId = ((profileJson.data as Record<string, unknown> | undefined)?.user as
-          | Record<string, unknown>
-          | undefined)?.id;
-
-        if (typeof userId === "string" || typeof userId === "number") {
-          const storiesRes = await fetchWithTimeout(
-            `https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=${encodeURIComponent(String(userId))}`,
-            {
-              headers: {
-                "User-Agent": DESKTOP_UA,
-                "X-IG-App-ID": IG_APP_IDS[1],
-                Cookie: cookie,
-                Accept: "application/json",
-              },
-            },
-            8000
-          );
-
-          if (storiesRes.ok) {
-            const storiesJson = (await storiesRes.json()) as Record<string, unknown>;
-            const reels = storiesJson.reels as Record<string, unknown> | undefined;
-            const userReel = reels?.[String(userId)] as Record<string, unknown> | undefined;
-            const rawItems = Array.isArray(userReel?.items)
-              ? (userReel.items as Array<Record<string, unknown>>)
+    // 1. Direct media PK lookup when a numeric story ID is present
+    if (!isHighlight && storyId && /^\d{5,32}$/.test(storyId)) {
+      try {
+        const mediaRes = await fetchWithTimeout(
+          `https://www.instagram.com/api/v1/media/${encodeURIComponent(storyId)}/info/`,
+          { headers: buildCookieHeaders(cookie, normalizedUrl) },
+          8000
+        );
+        lastStatus = mediaRes.status;
+        if (mediaRes.status === 401 || mediaRes.status === 403) sawAuthError = true;
+        if (mediaRes.status === 429) sawRateLimit = true;
+        if (mediaRes.ok) {
+          const text = await mediaRes.text();
+          if (text.startsWith("{")) {
+            const json = JSON.parse(text) as Record<string, unknown>;
+            const items = Array.isArray(json.items)
+              ? (json.items as Array<Record<string, unknown>>)
               : [];
-
-            const targetItems = storyId
-              ? rawItems.filter((it) => String(it.pk) === storyId || String(it.id).startsWith(storyId))
-              : rawItems;
-            const list = targetItems.length > 0 ? targetItems : rawItems;
-
-            const mediaItems: MediaItem[] = [];
-            list.forEach((it, idx) => {
-              const vid = pickBestCandidate(
-                Array.isArray(it.video_versions)
-                  ? (it.video_versions as Array<Record<string, unknown>>)
-                  : undefined
-              );
-              const img = pickBestCandidate(
-                (it.image_versions2 as Record<string, unknown> | undefined)?.candidates as
-                  | Array<Record<string, unknown>>
-                  | undefined
-              );
-              if (vid) {
-                mediaItems.push({
-                  url: vid.url,
-                  type: "video",
-                  label: `Story ${idx + 1} · Video`,
-                  width: vid.width,
-                  height: vid.height,
-                  thumbnail: img?.url,
-                });
-              } else if (img) {
-                mediaItems.push({
-                  url: img.url,
-                  type: "image",
-                  label: `Story ${idx + 1} · Photo`,
-                  width: img.width,
-                  height: img.height,
-                  thumbnail: img.url,
-                });
-              }
-            });
-
-            if (mediaItems.length > 0) {
-              return {
-                title: `Stories by @${storyUsername}`,
-                author: storyUsername,
-                thumbnail: mediaItems[0].thumbnail ?? null,
-                mediaItems: dedupeMedia(mediaItems),
-                source: "stories",
-              };
+            if (items[0]) {
+              const candidate = parseMediaObject(items[0], storyId, "stories");
+              if (candidate) return { candidate };
             }
           }
         }
+      } catch {
+        // Fall through to reels_media
       }
-    } catch {
-      // Fall through to yt-dlp
     }
+
+    // 2. Highlights or active user Stories via reels_media API
+    let reelId: string | null = null;
+    if (isHighlight && storyId) {
+      reelId = `highlight:${storyId}`;
+    } else if (storyUsername && storyUsername !== "highlights") {
+      const { userId, status } = await resolveUserId(storyUsername, cookie);
+      if (status) lastStatus = status;
+      if (status === 401 || status === 403) sawAuthError = true;
+      if (status === 429) sawRateLimit = true;
+      if (userId) reelId = userId;
+    }
+
+    if (reelId) {
+      try {
+        const storiesRes = await fetchWithTimeout(
+          `https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=${encodeURIComponent(reelId)}`,
+          { headers: buildCookieHeaders(cookie, normalizedUrl) },
+          8000
+        );
+        lastStatus = storiesRes.status;
+        if (storiesRes.status === 401 || storiesRes.status === 403) sawAuthError = true;
+        if (storiesRes.status === 429) sawRateLimit = true;
+
+        if (storiesRes.ok) {
+          const text = await storiesRes.text();
+          if (text.startsWith("{")) {
+            const storiesJson = JSON.parse(text) as Record<string, unknown>;
+            const reels = storiesJson.reels as Record<string, unknown> | undefined;
+            const userReel = (reels?.[reelId] ?? Object.values(reels || {})[0]) as
+              | Record<string, unknown>
+              | undefined;
+            const rawItems = Array.isArray(userReel?.items)
+              ? (userReel.items as Array<Record<string, unknown>>)
+              : [];
+            const mediaItems = parseStoryItems(rawItems, isHighlight ? undefined : storyId);
+
+            if (mediaItems.length > 0) {
+              return {
+                candidate: {
+                  title: isHighlight
+                    ? `Highlight ${storyId}`
+                    : `Stories by @${storyUsername}`,
+                  author: isHighlight ? null : (storyUsername ?? null),
+                  thumbnail: mediaItems[0].thumbnail ?? null,
+                  mediaItems,
+                  source: "stories",
+                  isComplete: true,
+                },
+              };
+            }
+            return { candidate: null, failureReason: "no_stories", status: storiesRes.status };
+          }
+          // Non-JSON HTML (likely login redirect) means the session cookie is invalid/expired
+          sawAuthError = true;
+        }
+      } catch {
+        // Fall through to yt-dlp
+      }
+    }
+
+    // Try optional yt-dlp if installed locally
+    const ytdlp = await tryYtDlpExtraction(normalizedUrl, storyId || storyUsername || "story");
+    if (ytdlp && ytdlp.mediaItems.length > 0) return { candidate: ytdlp };
+
+    if (sawRateLimit) return { candidate: null, failureReason: "rate_limited", status: 429 };
+    if (sawAuthError) return { candidate: null, failureReason: "auth_failed", status: lastStatus };
+    return { candidate: null, failureReason: "error", status: lastStatus };
   }
 
-  // Try optional yt-dlp if installed locally
-  return tryYtDlpExtraction(normalizedUrl, storyId || storyUsername || "story");
+  // No cookie configured: try optional yt-dlp if installed locally
+  const ytdlp = await tryYtDlpExtraction(normalizedUrl, storyId || storyUsername || "story");
+  if (ytdlp && ytdlp.mediaItems.length > 0) return { candidate: ytdlp };
+
+  return { candidate: null, failureReason: "no_cookie" };
 }
 
 /**
@@ -797,6 +1108,8 @@ async function tryEmbedExtraction(shortcode: string): Promise<ExtractionCandidat
     `https://www.instagram.com/p/${shortcode}/embed/`,
   ];
 
+  let best: ExtractionCandidate | null = null;
+
   for (const embedUrl of embedUrls) {
     try {
       const headers: Record<string, string> = {
@@ -813,8 +1126,11 @@ async function tryEmbedExtraction(shortcode: string): Promise<ExtractionCandidat
       if (!html || html.includes("EmbedIsBroken")) continue;
 
       // First try parsing the full embedded carousel / post JSON object
-      const richCandidate = tryParseEmbeddedSidecarJson(html, shortcode);
-      if (richCandidate) return richCandidate;
+      const richCandidate = tryParseEmbeddedSidecarJson(html, shortcode, "embed");
+      if (richCandidate) {
+        best = pickBetterCandidate(best, richCandidate);
+        if (best.isComplete && best.mediaItems.length > 0) return best;
+      }
 
       // Fallback: scrape all videos & images present in HTML
       const { items, thumbnail } = extractAllMediaFromHtml(html);
@@ -836,14 +1152,21 @@ async function tryEmbedExtraction(shortcode: string): Promise<ExtractionCandidat
       }
 
       if (items.length > 0) {
-        return { title, author, thumbnail, mediaItems: items, source: "embed" };
+        best = pickBetterCandidate(best, {
+          title,
+          author,
+          thumbnail,
+          mediaItems: items,
+          source: "embed",
+          isComplete: false,
+        });
       }
     } catch {
       // Continue
     }
   }
 
-  return null;
+  return best;
 }
 
 /**
@@ -863,6 +1186,8 @@ async function tryPageExtraction(
   );
   const uas = [FB_BOT_UA, TWITTER_BOT_UA, MOBILE_UA];
 
+  let best: ExtractionCandidate | null = null;
+
   for (const targetUrl of urls) {
     for (const ua of uas) {
       try {
@@ -879,8 +1204,11 @@ async function tryPageExtraction(
         if (!html) continue;
 
         // Try structured JSON first so carousels stay complete
-        const richCandidate = tryParseEmbeddedSidecarJson(html, shortcode);
-        if (richCandidate) return { ...richCandidate, source: "page" };
+        const richCandidate = tryParseEmbeddedSidecarJson(html, shortcode, "page");
+        if (richCandidate) {
+          best = pickBetterCandidate(best, richCandidate);
+          if (best.isComplete && best.mediaItems.length > 0) return best;
+        }
 
         const { items, thumbnail } = extractAllMediaFromHtml(html);
         if (items.length === 0) continue;
@@ -904,18 +1232,55 @@ async function tryPageExtraction(
           .trim()
           .slice(0, 220);
 
-        return { title, author, thumbnail, mediaItems: items, source: "page" };
+        best = pickBetterCandidate(best, {
+          title,
+          author,
+          thumbnail,
+          mediaItems: items,
+          source: "page",
+          isComplete: false,
+        });
       } catch {
         // Continue
       }
     }
   }
 
-  return null;
+  return best;
 }
 
 /**
- * Strategy 4: Legacy ?__a=1&__d=dis JSON endpoint.
+ * Strategy 4: Authenticated v1 media info endpoint (returns full carousel_media array).
+ */
+async function tryV1MediaInfo(shortcode: string): Promise<ExtractionCandidate | null> {
+  const cookie = getOptionalCookie();
+  if (!cookie) return null;
+
+  const mediaId = shortcodeToMediaId(shortcode);
+  if (!mediaId) return null;
+
+  try {
+    const res = await fetchWithTimeout(
+      `https://www.instagram.com/api/v1/media/${encodeURIComponent(mediaId)}/info/`,
+      { headers: buildCookieHeaders(cookie, `https://www.instagram.com/p/${shortcode}/`) },
+      8000
+    );
+    if (!res.ok) return null;
+    const text = await res.text();
+    if (!text.startsWith("{")) return null;
+    const json = JSON.parse(text) as Record<string, unknown>;
+    const items = Array.isArray(json.items)
+      ? (json.items as Array<Record<string, unknown>>)
+      : [];
+    if (!items[0]) return null;
+    return parseMediaObject(items[0], shortcode, "json");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Strategy 5: Legacy ?__a=1&__d=dis JSON endpoint.
  */
 async function tryJsonEndpoint(shortcode: string): Promise<ExtractionCandidate | null> {
   const cookie = getOptionalCookie();
@@ -963,7 +1328,7 @@ async function tryJsonEndpoint(shortcode: string): Promise<ExtractionCandidate |
 }
 
 /**
- * Strategy 5: Public embed-proxy fallbacks (kkinstagram, vxinstagram, instagramez)
+ * Strategy 6: Public embed-proxy fallbacks (kkinstagram, vxinstagram, instagramez)
  * collecting ALL images and videos returned for carousels too.
  */
 async function tryProxyEmbeds(shortcode: string): Promise<ExtractionCandidate | null> {
@@ -971,8 +1336,12 @@ async function tryProxyEmbeds(shortcode: string): Promise<ExtractionCandidate | 
     `https://www.kkinstagram.com/p/${shortcode}/`,
     `https://www.kkinstagram.com/reel/${shortcode}/`,
     `https://www.vxinstagram.com/p/${shortcode}/`,
+    `https://www.vxinstagram.com/reel/${shortcode}/`,
     `https://www.instagramez.com/p/${shortcode}/`,
+    `https://www.instagramez.com/reel/${shortcode}/`,
   ];
+
+  let best: ExtractionCandidate | null = null;
 
   for (const proxyUrl of proxyUrls) {
     try {
@@ -992,13 +1361,15 @@ async function tryProxyEmbeds(shortcode: string): Promise<ExtractionCandidate | 
 
       const contentType = res.headers.get("content-type") || "";
       if (contentType.startsWith("video/") && isAllowedMediaUrl(res.url)) {
-        return {
+        best = pickBetterCandidate(best, {
           title: `Instagram ${shortcode}`,
           author: null,
           thumbnail: null,
           mediaItems: [{ url: res.url, type: "video", label: "Video (MP4)" }],
           source: "proxy",
-        };
+          isComplete: false,
+        });
+        continue;
       }
 
       const html = await res.text();
@@ -1017,13 +1388,22 @@ async function tryProxyEmbeds(shortcode: string): Promise<ExtractionCandidate | 
 
       const author = ogTitle ? ogTitle.replace(/^@/, "").split(/\s+/)[0] : null;
 
-      return { title, author, thumbnail, mediaItems: items, source: "proxy" };
+      const candidate: ExtractionCandidate = {
+        title,
+        author,
+        thumbnail,
+        mediaItems: items,
+        source: "proxy",
+        isComplete: false,
+      };
+      best = pickBetterCandidate(best, candidate);
+      if (best.mediaItems.length > 1) return best;
     } catch {
       // Continue
     }
   }
 
-  return null;
+  return best;
 }
 
 /**
@@ -1121,9 +1501,9 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Handle Instagram Stories explicitly
+  // Handle Instagram Stories & Highlights explicitly
   if (parsed.kind === "story") {
-    const storyResult = await tryStoriesExtraction(
+    const { candidate: storyResult, failureReason } = await tryStoriesExtraction(
       parsed.storyUsername,
       parsed.storyId,
       parsed.normalizedUrl
@@ -1142,14 +1522,62 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    if (failureReason === "no_cookie") {
+      return NextResponse.json<ResolveResponse>(
+        {
+          ok: false,
+          error:
+            "Instagram Stories require a logged-in session because Meta blocks anonymous Story fetches. Add your INSTAGRAM_COOKIE environment variable in Vercel to enable Story downloads.",
+          code: "STORY_AUTH_REQUIRED",
+        },
+        { status: 403 }
+      );
+    }
+
+    if (failureReason === "auth_failed") {
+      return NextResponse.json<ResolveResponse>(
+        {
+          ok: false,
+          error:
+            "Your INSTAGRAM_COOKIE session was rejected or expired by Instagram. Copy a fresh sessionid cookie from your browser, update INSTAGRAM_COOKIE in Vercel, and redeploy.",
+          code: "PRIVATE_OR_RESTRICTED",
+        },
+        { status: 403 }
+      );
+    }
+
+    if (failureReason === "no_stories") {
+      return NextResponse.json<ResolveResponse>(
+        {
+          ok: false,
+          error:
+            "No active stories were found for this link. The story may have expired (stories last 24 hours) or the account has no public stories right now.",
+          code: "NOT_FOUND",
+        },
+        { status: 404 }
+      );
+    }
+
+    if (failureReason === "rate_limited") {
+      return NextResponse.json<ResolveResponse>(
+        {
+          ok: false,
+          error:
+            "Instagram temporarily rate-limited Story requests. Wait a few minutes and try again.",
+          code: "RATE_LIMITED",
+        },
+        { status: 429 }
+      );
+    }
+
     return NextResponse.json<ResolveResponse>(
       {
         ok: false,
         error:
-          "Instagram Stories require a logged-in session because Meta blocks anonymous Story fetches. Add your INSTAGRAM_COOKIE environment variable in Vercel to enable Story downloads.",
-        code: "STORY_AUTH_REQUIRED",
+          "Could not load this Instagram Story right now. Make sure the account is public or you follow it, and that your INSTAGRAM_COOKIE is still active.",
+        code: "EXTRACTION_FAILED",
       },
-      { status: 403 }
+      { status: 422 }
     );
   }
 
@@ -1174,6 +1602,7 @@ export async function POST(req: NextRequest) {
   }
 
   const strategies: Array<() => Promise<ExtractionCandidate | null>> = [
+    () => tryV1MediaInfo(shortcode),
     () => tryGraphqlPost(shortcode),
     () => tryJsonEndpoint(shortcode),
     () => tryEmbedExtraction(shortcode),
@@ -1187,8 +1616,12 @@ export async function POST(req: NextRequest) {
     try {
       const candidate = await strategy();
       if (candidate && candidate.mediaItems.length > 0) {
-        result = candidate;
-        break;
+        result = pickBetterCandidate(result, candidate);
+        // Only stop early when we have authoritative full JSON media data.
+        // Incomplete HTML fallbacks (e.g. a single og:image) keep searching so carousels get all slides.
+        if (result.isComplete) {
+          break;
+        }
       }
     } catch {
       // Continue to next strategy

@@ -254,3 +254,22 @@ export function decodeHtmlEntities(input: string): string {
       return Number.isFinite(code) ? String.fromCodePoint(code) : _;
     });
 }
+
+const IG_SHORTCODE_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/**
+ * Converts an Instagram shortcode (e.g. "CxYz123") into its numeric media PK/ID.
+ */
+export function shortcodeToMediaId(shortcode: string): string | null {
+  if (!shortcode || !/^[A-Za-z0-9_-]{1,20}$/.test(shortcode)) return null;
+  let id = BigInt(0);
+  const base = BigInt(64);
+  for (const ch of shortcode) {
+    const idx = IG_SHORTCODE_ALPHABET.indexOf(ch);
+    if (idx === -1) return null;
+    id = id * base + BigInt(idx);
+  }
+  return id > BigInt(0) ? id.toString() : null;
+}
+
