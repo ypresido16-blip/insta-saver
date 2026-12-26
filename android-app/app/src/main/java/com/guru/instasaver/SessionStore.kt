@@ -40,9 +40,47 @@ class SessionStore(context: Context) {
         }
     }
 
+    fun getRapidApiKey(): String? {
+        val raw = prefs.getString(KEY_RAPIDAPI_KEY, null)?.trim()
+        return raw?.takeIf { it.isNotEmpty() }
+    }
+
+    fun getRapidApiHost(): String {
+        val raw = prefs.getString(KEY_RAPIDAPI_HOST, null)?.trim()
+        return if (!raw.isNullOrEmpty()) raw else DEFAULT_RAPIDAPI_HOST
+    }
+
+    fun hasRapidApiKey(): Boolean = !getRapidApiKey().isNullOrEmpty()
+
+    fun saveRapidApi(key: String, host: String) {
+        val cleanKey = key.trim()
+        val cleanHost = host.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .trimEnd('/')
+            .ifEmpty { DEFAULT_RAPIDAPI_HOST }
+        prefs.edit()
+            .putString(KEY_RAPIDAPI_KEY, cleanKey)
+            .putString(KEY_RAPIDAPI_HOST, cleanHost)
+            .apply()
+    }
+
+    fun clearRapidApi() {
+        prefs.edit()
+            .remove(KEY_RAPIDAPI_KEY)
+            .remove(KEY_RAPIDAPI_HOST)
+            .apply()
+    }
+
+    fun hasAnyStoryAuth(): Boolean = hasRapidApiKey() || hasSession()
+
     companion object {
         private const val PREFS_NAME = "guru_insta_saver_prefs"
         private const val KEY_COOKIE = "optional_ig_cookie"
+        private const val KEY_RAPIDAPI_KEY = "rapidapi_key"
+        private const val KEY_RAPIDAPI_HOST = "rapidapi_host"
+        const val DEFAULT_RAPIDAPI_HOST =
+            "instagram-downloader-download-instagram-stories-videos4.p.rapidapi.com"
 
         fun normalizeCookie(rawInput: String): String? {
             var raw = rawInput.trim()

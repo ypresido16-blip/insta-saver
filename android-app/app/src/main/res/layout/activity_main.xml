@@ -47,7 +47,7 @@
             android:focusable="true"
             android:paddingHorizontal="10dp"
             android:paddingVertical="5dp"
-            android:text="Stories Login"
+            android:text="Stories Key"
             android:textColor="@color/ink_muted"
             android:textSize="11sp"
             android:textStyle="bold" />
@@ -225,7 +225,7 @@
                     android:focusable="true"
                     android:paddingHorizontal="14dp"
                     android:paddingVertical="8dp"
-                    android:text="Sign in for Stories (Optional)"
+                    android:text="Set RapidAPI Key (Stories)"
                     android:textColor="@color/ink"
                     android:textSize="12sp"
                     android:textStyle="bold"

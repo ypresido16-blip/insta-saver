@@ -166,27 +166,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnStoriesAuth.setOnClickListener {
-            if (sessionStore.hasSession()) {
-                AlertDialog.Builder(this)
-                    .setTitle("Stories Session Active")
-                    .setMessage("Your optional Instagram login is active for downloading Stories. Reels, Videos, and Photos always work without logging in.")
-                    .setPositiveButton("Refresh Login") { _, _ ->
-                        signInLauncher.launch(Intent(this, SignInActivity::class.java))
-                    }
-                    .setNegativeButton("Sign Out") { _, _ ->
-                        sessionStore.clearSession()
-                        updateAuthPill()
-                        Toast.makeText(this, "Signed out. Public downloads still work!", Toast.LENGTH_SHORT).show()
-                    }
-                    .setNeutralButton("Close", null)
-                    .show()
-            } else {
-                signInLauncher.launch(Intent(this, SignInActivity::class.java))
-            }
+            showStoriesSetupDialog()
         }
 
         btnErrorSignIn.setOnClickListener {
-            signInLauncher.launch(Intent(this, SignInActivity::class.java))
+            showStoriesSetupDialog()
         }
 
         btnCloseResult.setOnClickListener {
@@ -250,15 +234,96 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateAuthPill() {
-        if (sessionStore.hasSession()) {
-            btnStoriesAuth.text = "Stories ✓"
-            btnStoriesAuth.setBackgroundResource(R.drawable.bg_pill_success)
-            btnStoriesAuth.setTextColor(getColor(R.color.success))
+    private fun showStoriesSetupDialog() {
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+        }
+
+        val info = TextView(this).apply {
+            text = "Paste your free RapidAPI key to download Instagram Stories with no login required. (Reels, Videos & Photos always work without any key.)"
+            textSize = 12f
+            setPadding(0, 0, 0, pad / 2)
+        }
+        container.addView(info)
+
+        val keyLabel = TextView(this).apply {
+            text = "X-RapidAPI-Key"
+            textSize = 12f
+        }
+        container.addView(keyLabel)
+
+        val etKey = EditText(this).apply {
+            hint = "Paste RapidAPI Key here"
+            setText(sessionStore.getRapidApiKey().orEmpty())
+            setSingleLine(true)
+        }
+        container.addView(etKey)
+
+        val hostLabel = TextView(this).apply {
+            text = "X-RapidAPI-Host"
+            textSize = 12f
+            setPadding(0, pad / 2, 0, 0)
+        }
+        container.addView(hostLabel)
+
+        val etHost = EditText(this).apply {
+            hint = SessionStore.DEFAULT_RAPIDAPI_HOST
+            setText(sessionStore.getRapidApiHost())
+            setSingleLine(true)
+        }
+        container.addView(etHost)
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Stories RapidAPI Setup")
+            .setView(container)
+            .setPositiveButton("Save Key") { _, _ ->
+                val key = etKey.text.toString().trim()
+                val host = etHost.text.toString().trim()
+                if (key.isEmpty()) {
+                    sessionStore.clearRapidApi()
+                    Toast.makeText(this, "RapidAPI key cleared", Toast.LENGTH_SHORT).show()
+                } else {
+                    sessionStore.saveRapidApi(key, host)
+                    Toast.makeText(this, "RapidAPI key saved on this phone!", Toast.LENGTH_SHORT).show()
+                }
+                updateAuthPill()
+            }
+            .setNeutralButton("IG Login") { _, _ ->
+                signInLauncher.launch(Intent(this, SignInActivity::class.java))
+            }
+
+        if (sessionStore.hasRapidApiKey()) {
+            builder.setNegativeButton("Clear Key") { _, _ ->
+                sessionStore.clearRapidApi()
+                updateAuthPill()
+                Toast.makeText(this, "RapidAPI key cleared", Toast.LENGTH_SHORT).show()
+            }
         } else {
-            btnStoriesAuth.text = "Stories Login"
-            btnStoriesAuth.setBackgroundResource(R.drawable.bg_pill_subtle)
-            btnStoriesAuth.setTextColor(getColor(R.color.ink_muted))
+            builder.setNegativeButton("Cancel", null)
+        }
+
+        builder.show()
+    }
+
+    private fun updateAuthPill() {
+        when {
+            sessionStore.hasRapidApiKey() -> {
+                btnStoriesAuth.text = "Stories ✓"
+                btnStoriesAuth.setBackgroundResource(R.drawable.bg_pill_success)
+                btnStoriesAuth.setTextColor(getColor(R.color.success))
+            }
+            sessionStore.hasSession() -> {
+                btnStoriesAuth.text = "Stories ✓"
+                btnStoriesAuth.setBackgroundResource(R.drawable.bg_pill_success)
+                btnStoriesAuth.setTextColor(getColor(R.color.success))
+            }
+            else -> {
+                btnStoriesAuth.text = "Stories Key"
+                btnStoriesAuth.setBackgroundResource(R.drawable.bg_pill_subtle)
+                btnStoriesAuth.setTextColor(getColor(R.color.ink_muted))
+            }
         }
     }
 
@@ -277,8 +342,10 @@ class MainActivity : AppCompatActivity() {
         btnDownload.alpha = 0.6f
 
         val optionalCookie = sessionStore.getCookie()
+        val rapidApiKey = sessionStore.getRapidApiKey()
+        val rapidApiHost = sessionStore.getRapidApiHost()
         executor.execute {
-            val result = InstagramExtractor.resolve(cleaned, optionalCookie)
+            val result = InstagramExtractor.resolve(cleaned, optionalCookie, rapidApiKey, rapidApiHost)
             runOnUiThread {
                 loadingContainer.visibility = View.GONE
                 btnDownload.isEnabled = true

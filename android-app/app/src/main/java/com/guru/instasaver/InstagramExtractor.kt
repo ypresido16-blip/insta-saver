@@ -190,15 +190,20 @@ object InstagramExtractor {
         return cleaned.ifEmpty { "guru-insta-saver-media.mp4" }
     }
 
-    fun resolve(rawInput: String, optionalCookie: String?): ResolveResult {
+    fun resolve(
+        rawInput: String,
+        optionalCookie: String?,
+        rapidApiKey: String? = null,
+        rapidApiHost: String = SessionStore.DEFAULT_RAPIDAPI_HOST
+    ): ResolveResult {
         val parsed = parseInstagramUrl(rawInput)
             ?: return ResolveResult.Error(
                 "Paste a valid Instagram link — Reel, Post/Carousel, Video, Story, or Share link."
             )
 
-        // Stories always require an optional logged-in session
+        // Stories use RapidAPI (no Instagram login required) or optional on-device cookie
         if (parsed.kind == "story") {
-            return resolveStories(parsed, optionalCookie)
+            return resolveStories(parsed, optionalCookie, rapidApiKey, rapidApiHost)
         }
 
         var shortcode = parsed.shortcode
@@ -622,12 +627,36 @@ object InstagramExtractor {
 
     /**
      * Stories/Highlights extraction — ONLY called for /stories/ links.
-     * Requires the user's optional on-device Instagram WebView login.
+     * 1) Tries RapidAPI first when a key is saved (no Instagram login required).
+     * 2) Falls back to optional on-device Instagram cookie if present.
      */
-    private fun resolveStories(parsed: ParsedInstagramUrl, cookie: String?): ResolveResult {
+    private fun resolveStories(
+        parsed: ParsedInstagramUrl,
+        cookie: String?,
+        rapidApiKey: String?,
+        rapidApiHost: String
+    ): ResolveResult {
+        val cleanKey = rapidApiKey?.trim().orEmpty()
+        var rapidApiError: String? = null
+        if (cleanKey.isNotEmpty()) {
+            val apiResult = tryRapidApiStories(parsed, cleanKey, rapidApiHost)
+            if (apiResult is ResolveResult.Success) {
+                return apiResult
+            }
+            if (apiResult is ResolveResult.Error) {
+                rapidApiError = apiResult.message
+            }
+        }
+
         if (cookie.isNullOrEmpty() || !cookie.contains("sessionid=")) {
+            if (!rapidApiError.isNullOrEmpty()) {
+                return ResolveResult.Error(
+                    rapidApiError,
+                    isStoryAuthRequired = true
+                )
+            }
             return ResolveResult.Error(
-                "Instagram Stories require a quick sign-in because Meta blocks anonymous Story downloads. Tap \"Stories Login\" above to sign in — Reels, Videos & Photos always work without logging in!",
+                "To download Instagram Stories without logging in, tap \"Stories Key\" above and paste your free RapidAPI key. (Reels, Videos & Photos always work with no key or login!)",
                 isStoryAuthRequired = true
             )
         }
@@ -1109,6 +1138,191 @@ object InstagramExtractor {
                 .replace("\\u003D", "=")
                 .replace("\\/", "/")
                 .replace("&amp;", "&")
+        }
+    }
+
+    private fun tryRapidApiStories(
+        parsed: ParsedInstagramUrl,
+        apiKey: String,
+        rawHost: String
+    ): ResolveResult {
+        val host = rawHost.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .trimEnd('/')
+            .ifEmpty { SessionStore.DEFAULT_RAPIDAPI_HOST }
+
+        val encodedUrl = URLEncoder.encode(parsed.normalizedUrl, "UTF-8")
+        val encodedUser = parsed.storyUsername?.let { URLEncoder.encode(it, "UTF-8") }
+
+        val endpoints = buildList {
+            add("https://$host/convert?url=$encodedUrl")
+            add("https://$host/index?url=$encodedUrl")
+            add("https://$host/?url=$encodedUrl")
+            add("https://$host/v1/stories?url=$encodedUrl")
+            if (!encodedUser.isNullOrEmpty() && !parsed.storyUsername.equals("highlights", ignoreCase = true)) {
+                add("https://$host/v1/stories?username_or_id_or_url=$encodedUser")
+                add("https://$host/api/stories?username=$encodedUser")
+            }
+        }
+
+        val headers = mapOf(
+            "X-RapidAPI-Key" to apiKey,
+            "X-RapidAPI-Host" to host,
+            "Accept" to "application/json",
+            "User-Agent" to DESKTOP_UA
+        )
+
+        var lastStatus = 0
+        var lastSnippet = ""
+
+        for (endpoint in endpoints) {
+            val res = httpGet(endpoint, headers, timeoutMs = 15000) ?: continue
+            lastStatus = res.code
+            val trimmed = res.body.trim()
+            if (trimmed.isEmpty()) continue
+            lastSnippet = trimmed.take(120)
+
+            if (res.code == 401 || res.code == 403) {
+                return ResolveResult.Error(
+                    "RapidAPI rejected your key or subscription (HTTP ${res.code}). Make sure you subscribed to the API on RapidAPI and pasted the exact key + host."
+                )
+            }
+            if (res.code == 429) {
+                return ResolveResult.Error(
+                    "RapidAPI rate limit reached (HTTP 429). Wait a moment or check your RapidAPI quota."
+                )
+            }
+            if (res.code !in 200..299) continue
+            if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) continue
+
+            try {
+                val items = mutableListOf<MediaItem>()
+                var thumb: String? = null
+                val parsedJson = if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONObject(trimmed)
+                collectMediaFromRapidApiJson(parsedJson, items) { foundThumb ->
+                    if (thumb == null) thumb = foundThumb
+                }
+
+                val deduped = dedupeMedia(items)
+                if (deduped.isNotEmpty()) {
+                    val labeled = deduped.mapIndexed { idx, item ->
+                        item.copy(
+                            label = if (deduped.size > 1) {
+                                if (item.isVideo) "Story ${idx + 1} · Video" else "Story ${idx + 1} · Photo"
+                            } else {
+                                if (item.isVideo) "Story Video (MP4)" else "Story Photo (JPG)"
+                            },
+                            thumbnail = item.thumbnail ?: thumb
+                        )
+                    }
+                    val author = parsed.storyUsername?.takeUnless { it.equals("highlights", ignoreCase = true) }
+                    return ResolveResult.Success(
+                        ResolveSuccess(
+                            shortcode = parsed.shortcode ?: parsed.storyUsername ?: "story",
+                            sourceUrl = parsed.normalizedUrl,
+                            title = if (!author.isNullOrEmpty()) "Story by @$author" else "Instagram Story",
+                            author = author,
+                            thumbnail = thumb ?: labeled.firstOrNull()?.thumbnail,
+                            isVideo = labeled.any { it.isVideo },
+                            mediaItems = labeled,
+                            source = "stories"
+                        )
+                    )
+                }
+            } catch (_: Throwable) {
+                // Try next endpoint pattern
+            }
+        }
+
+        val hint = when {
+            lastStatus == 0 -> "No response from $host. Check your internet connection and RapidAPI Host."
+            lastStatus == 404 -> "Endpoint not found on $host (HTTP 404). Make sure your RapidAPI Host matches the API you subscribed to."
+            lastSnippet.isNotEmpty() -> "RapidAPI ($host) returned no downloadable story media (HTTP $lastStatus)."
+            else -> "Could not fetch this Story via RapidAPI (HTTP $lastStatus)."
+        }
+        return ResolveResult.Error(hint)
+    }
+
+    private fun collectMediaFromRapidApiJson(
+        node: Any?,
+        out: MutableList<MediaItem>,
+        onThumb: (String) -> Unit
+    ) {
+        when (node) {
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    collectMediaFromRapidApiJson(node.opt(i), out, onThumb)
+                }
+            }
+            is JSONObject -> {
+                val thumbUrl = node.optString("thumb").ifEmpty {
+                    node.optString("thumbnail").ifEmpty { node.optString("thumbnail_url") }
+                }
+                if (thumbUrl.isNotEmpty() && isAllowedMediaUrl(thumbUrl)) {
+                    onThumb(thumbUrl)
+                }
+
+                // Standard Instagram v1 structures inside RapidAPI payloads
+                val vidVersions = node.optJSONArray("video_versions")
+                val bestVid = pickBestCandidate(vidVersions)
+                val imgCandidates = node.optJSONObject("image_versions2")?.optJSONArray("candidates")
+                val bestImg = pickBestCandidate(imgCandidates)
+                if (bestVid != null) {
+                    out.add(MediaItem(bestVid.url, "video", "Story Video (MP4)", bestVid.width, bestVid.height, bestImg?.url ?: thumbUrl.takeIf { isAllowedMediaUrl(it) }))
+                    return
+                }
+                if (bestImg != null && node.has("media_type") && node.optInt("media_type") == 1) {
+                    out.add(MediaItem(bestImg.url, "image", "Story Photo (JPG)", bestImg.width, bestImg.height, bestImg.url))
+                    return
+                }
+
+                // Common flat fields returned by RapidAPI Instagram Downloader APIs
+                val typeHint = node.optString("type").lowercase()
+                val directVideo = node.optString("video_url").ifEmpty { node.optString("video") }
+                if (directVideo.startsWith("https://") && isAllowedMediaUrl(directVideo)) {
+                    out.add(MediaItem(directVideo, "video", "Story Video (MP4)", thumbnail = thumbUrl.takeIf { isAllowedMediaUrl(it) }))
+                }
+
+                val genericUrl = node.optString("download_url")
+                    .ifEmpty { node.optString("url") }
+                    .ifEmpty { node.optString("link") }
+                if (genericUrl.startsWith("https://") && isAllowedMediaUrl(genericUrl)) {
+                    val isVid = typeHint.contains("video") ||
+                        genericUrl.contains(".mp4", ignoreCase = true) ||
+                        genericUrl.contains("mime_type=video", ignoreCase = true)
+                    val isImg = typeHint.contains("image") || typeHint.contains("photo") ||
+                        genericUrl.contains(".jpg", ignoreCase = true) ||
+                        genericUrl.contains(".jpeg", ignoreCase = true) ||
+                        genericUrl.contains(".webp", ignoreCase = true)
+                    if (isVid) {
+                        out.add(MediaItem(genericUrl, "video", "Story Video (MP4)", thumbnail = thumbUrl.takeIf { isAllowedMediaUrl(it) }))
+                    } else if (isImg) {
+                        out.add(MediaItem(genericUrl, "image", "Story Photo (JPG)", thumbnail = genericUrl))
+                    }
+                }
+
+                // Recurse into nested keys
+                val recurseKeys = listOf("data", "result", "results", "media", "items", "stories", "reel", "response", "url_list")
+                for (key in recurseKeys) {
+                    if (node.has(key)) {
+                        collectMediaFromRapidApiJson(node.opt(key), out, onThumb)
+                    }
+                }
+            }
+            is String -> {
+                if (node.startsWith("https://") && isAllowedMediaUrl(node)) {
+                    val isVid = node.contains(".mp4", ignoreCase = true)
+                    out.add(
+                        MediaItem(
+                            node,
+                            if (isVid) "video" else "image",
+                            if (isVid) "Story Video (MP4)" else "Story Photo (JPG)",
+                            thumbnail = if (!isVid) node else null
+                        )
+                    )
+                }
+            }
         }
     }
 
