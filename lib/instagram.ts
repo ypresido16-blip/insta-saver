@@ -4,6 +4,7 @@ export interface MediaItem {
   label: string;
   width?: number;
   height?: number;
+  thumbnail?: string;
 }
 
 export interface ResolveSuccess {
@@ -15,7 +16,7 @@ export interface ResolveSuccess {
   thumbnail: string | null;
   isVideo: boolean;
   mediaItems: MediaItem[];
-  source: "graphql" | "embed" | "page" | "proxy" | "json" | "ytdlp";
+  source: "graphql" | "embed" | "page" | "proxy" | "json" | "stories" | "ytdlp";
 }
 
 export interface ResolveError {
@@ -24,6 +25,7 @@ export interface ResolveError {
   code:
     | "INVALID_URL"
     | "PRIVATE_OR_RESTRICTED"
+    | "STORY_AUTH_REQUIRED"
     | "NOT_FOUND"
     | "RATE_LIMITED"
     | "EXTRACTION_FAILED";
@@ -34,11 +36,14 @@ export type ResolveResponse = ResolveSuccess | ResolveError;
 export interface ParsedInstagramUrl {
   shortcode: string | null;
   normalizedUrl: string;
-  kind: "reel" | "p" | "tv" | "share";
+  kind: "reel" | "p" | "tv" | "share" | "story";
   needsRedirect: boolean;
+  storyUsername?: string;
+  storyId?: string;
 }
 
 const SHORTCODE_REGEX = /^[A-Za-z0-9_-]{5,64}$/;
+const USERNAME_REGEX = /^[A-Za-z0-9._]{1,40}$/;
 
 const ALLOWED_IG_HOSTS = new Set([
   "instagram.com",
@@ -85,14 +90,7 @@ export function extractInstagramUrlFromText(rawInput: string): string {
 }
 
 /**
- * Validates an Instagram reel/video/post/share URL and returns normalized info.
- * Handles:
- * - /reel/SHORTCODE/
- * - /reels/SHORTCODE/
- * - /p/SHORTCODE/
- * - /tv/SHORTCODE/
- * - /username/reel/SHORTCODE/ or /username/p/SHORTCODE/
- * - /share/reel/TOKEN/, /share/p/TOKEN/, /share/video/TOKEN/, /share/TOKEN/
+ * Validates an Instagram reel/video/post/carousel/share/story URL and returns normalized info.
  */
 export function parseInstagramUrl(rawInput: string): ParsedInstagramUrl | null {
   const extracted = extractInstagramUrlFromText(rawInput);
@@ -122,8 +120,41 @@ export function parseInstagramUrl(rawInput: string): ParsedInstagramUrl | null {
   const segments = parsed.pathname.split("/").filter(Boolean);
   if (segments.length === 0) return null;
 
+  // Handle Instagram Stories URLs:
+  // /stories/USERNAME/STORY_ID/
+  // /stories/USERNAME/
+  // /stories/highlights/HIGHLIGHT_ID/
+  if (segments[0].toLowerCase() === "stories" && segments.length >= 2) {
+    const second = segments[1];
+    const third = segments[2];
+    if (second.toLowerCase() === "highlights" && third && SHORTCODE_REGEX.test(third)) {
+      return {
+        shortcode: third,
+        normalizedUrl: `https://www.instagram.com/stories/highlights/${third}/`,
+        kind: "story",
+        needsRedirect: false,
+        storyUsername: "highlights",
+        storyId: third,
+      };
+    }
+    if (USERNAME_REGEX.test(second)) {
+      const hasStoryId = Boolean(third && /^\d{5,32}$/.test(third));
+      const cleanUrl = hasStoryId
+        ? `https://www.instagram.com/stories/${second}/${third}/`
+        : `https://www.instagram.com/stories/${second}/`;
+      return {
+        shortcode: hasStoryId ? third : second,
+        normalizedUrl: cleanUrl,
+        kind: "story",
+        needsRedirect: false,
+        storyUsername: second,
+        storyId: hasStoryId ? third : undefined,
+      };
+    }
+  }
+
   // Handle Instagram mobile share URLs:
-  // /share/TOKEN or /share/reel/TOKEN or /share/p/TOKEN or /share/video/TOKEN
+  // /share/TOKEN, /share/reel/TOKEN, /share/p/TOKEN, /share/video/TOKEN
   const shareIdx = segments.findIndex((s) => s.toLowerCase() === "share");
   if (shareIdx !== -1 && segments.length > shareIdx + 1) {
     const cleanPath = `/${segments.slice(shareIdx).join("/")}/`;
@@ -158,7 +189,6 @@ export function parseInstagramUrl(rawInput: string): ParsedInstagramUrl | null {
 
 /**
  * Ensures proxy target URLs only point to trusted Instagram / Meta CDN hosts over HTTPS.
- * Prevents SSRF / open-proxy abuse.
  */
 export function isAllowedMediaUrl(rawUrl: string): boolean {
   try {
@@ -172,9 +202,6 @@ export function isAllowedMediaUrl(rawUrl: string): boolean {
   }
 }
 
-/**
- * Builds a clean local proxy URL for previewing or downloading Instagram media.
- */
 export function buildProxyUrl(
   remoteUrl: string,
   options: { filename: string; inline?: boolean }
