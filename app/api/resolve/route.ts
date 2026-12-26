@@ -33,8 +33,14 @@ interface ExtractionCandidate {
 }
 
 function getOptionalCookie(): string | undefined {
-  const cookie = process.env.INSTAGRAM_COOKIE?.trim();
-  return cookie || undefined;
+  const raw = process.env.INSTAGRAM_COOKIE?.trim();
+  if (!raw) return undefined;
+  // Allow pasting either a full cookie string ("sessionid=...; ds_user_id=...")
+  // or just the raw sessionid value itself.
+  if (!raw.includes("=")) {
+    return `sessionid=${raw}`;
+  }
+  return raw;
 }
 
 function dedupeMedia(items: MediaItem[]): MediaItem[] {
