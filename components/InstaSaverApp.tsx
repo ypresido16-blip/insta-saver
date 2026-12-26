@@ -242,17 +242,19 @@ export default function InstaSaverApp() {
               <input
                 ref={inputRef}
                 id="instagram-url-input"
-                type="url"
+                type="text"
                 inputMode="url"
                 autoComplete="off"
+                autoCapitalize="none"
+                autoCorrect="off"
                 spellCheck={false}
-                placeholder="https://www.instagram.com/reel/..."
+                placeholder="Paste Instagram reel or video link..."
                 value={urlInput}
                 onChange={(e) => {
                   setUrlInput(e.target.value);
                   if (error) setError(null);
                 }}
-                className="w-full h-12 pl-4 pr-24 rounded-xl bg-[var(--surface-subtle)] border border-transparent text-[15px] text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:border-[var(--border-strong)] focus:bg-[var(--surface)] transition-colors"
+                className="w-full h-12 pl-4 pr-12 sm:pr-24 rounded-xl bg-[var(--surface-subtle)] border border-transparent text-[15px] text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:outline-none focus:border-[var(--border-strong)] focus:bg-[var(--surface)] transition-colors"
                 aria-label="Instagram reel or video URL"
               />
               <div className="absolute right-2 flex items-center gap-1">
@@ -261,22 +263,22 @@ export default function InstaSaverApp() {
                     type="button"
                     id="clear-url-btn"
                     onClick={handleClear}
-                    className="h-8 px-2.5 rounded-lg text-[12px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] hover:bg-[var(--surface)] transition-colors flex items-center gap-1 cursor-pointer"
+                    className="h-8 px-2 sm:px-2.5 rounded-lg text-[12px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] hover:bg-[var(--surface)] transition-colors flex items-center gap-1 cursor-pointer"
                     aria-label="Clear URL"
                   >
                     <X className="w-3.5 h-3.5" />
-                    <span>Clear</span>
+                    <span className="hidden sm:inline">Clear</span>
                   </button>
                 ) : (
                   <button
                     type="button"
                     id="paste-url-btn"
                     onClick={() => void handlePaste()}
-                    className="h-8 px-2.5 rounded-lg text-[12px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] hover:bg-[var(--surface)] transition-colors flex items-center gap-1.5 cursor-pointer"
+                    className="h-8 px-2 sm:px-2.5 rounded-lg text-[12px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] hover:bg-[var(--surface)] transition-colors flex items-center gap-1.5 cursor-pointer"
                     aria-label="Paste from clipboard"
                   >
                     <ClipboardPaste className="w-3.5 h-3.5" />
-                    <span>Paste</span>
+                    <span className="hidden sm:inline">Paste</span>
                   </button>
                 )}
               </div>

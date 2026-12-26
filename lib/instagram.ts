@@ -15,18 +15,30 @@ export interface ResolveSuccess {
   thumbnail: string | null;
   isVideo: boolean;
   mediaItems: MediaItem[];
-  source: "embed" | "page" | "graphql" | "ytdlp";
+  source: "graphql" | "embed" | "page" | "proxy" | "json" | "ytdlp";
 }
 
 export interface ResolveError {
   ok: false;
   error: string;
-  code: "INVALID_URL" | "PRIVATE_OR_RESTRICTED" | "NOT_FOUND" | "RATE_LIMITED" | "EXTRACTION_FAILED";
+  code:
+    | "INVALID_URL"
+    | "PRIVATE_OR_RESTRICTED"
+    | "NOT_FOUND"
+    | "RATE_LIMITED"
+    | "EXTRACTION_FAILED";
 }
 
 export type ResolveResponse = ResolveSuccess | ResolveError;
 
-const SHORTCODE_REGEX = /^[A-Za-z0-9_-]{5,32}$/;
+export interface ParsedInstagramUrl {
+  shortcode: string | null;
+  normalizedUrl: string;
+  kind: "reel" | "p" | "tv" | "share";
+  needsRedirect: boolean;
+}
+
+const SHORTCODE_REGEX = /^[A-Za-z0-9_-]{5,64}$/;
 
 const ALLOWED_IG_HOSTS = new Set([
   "instagram.com",
@@ -34,26 +46,59 @@ const ALLOWED_IG_HOSTS = new Set([
   "m.instagram.com",
   "instagr.am",
   "www.instagr.am",
+  "ddinstagram.com",
+  "www.ddinstagram.com",
+  "kkinstagram.com",
+  "www.kkinstagram.com",
+  "vxinstagram.com",
+  "www.vxinstagram.com",
+  "instagramez.com",
+  "www.instagramez.com",
 ]);
 
 const ALLOWED_CDN_SUFFIXES = [
   ".cdninstagram.com",
   ".fbcdn.net",
   ".instagram.com",
+  ".kkinstagram.com",
+  ".vxinstagram.com",
+  ".ddinstagram.com",
+  ".instagramez.com",
 ];
 
 /**
- * Validates an Instagram reel/video/post URL and returns normalized info.
+ * Extracts the first Instagram URL found inside arbitrary pasted text.
  */
-export function parseInstagramUrl(rawInput: string): {
-  shortcode: string;
-  normalizedUrl: string;
-  kind: "reel" | "p" | "tv" | "share";
-} | null {
+export function extractInstagramUrlFromText(rawInput: string): string {
   const trimmed = rawInput.trim();
-  if (!trimmed) return null;
+  if (!trimmed) return "";
 
-  let candidate = trimmed;
+  const urlMatch = trimmed.match(
+    /(https?:\/\/)?(?:www\.|m\.)?(?:instagram\.com|instagr\.am)\/[^\s"'<>]+/i
+  );
+  if (urlMatch?.[0]) {
+    const found = urlMatch[0];
+    return /^https?:\/\//i.test(found) ? found : `https://${found}`;
+  }
+
+  return trimmed;
+}
+
+/**
+ * Validates an Instagram reel/video/post/share URL and returns normalized info.
+ * Handles:
+ * - /reel/SHORTCODE/
+ * - /reels/SHORTCODE/
+ * - /p/SHORTCODE/
+ * - /tv/SHORTCODE/
+ * - /username/reel/SHORTCODE/ or /username/p/SHORTCODE/
+ * - /share/reel/TOKEN/, /share/p/TOKEN/, /share/video/TOKEN/, /share/TOKEN/
+ */
+export function parseInstagramUrl(rawInput: string): ParsedInstagramUrl | null {
+  const extracted = extractInstagramUrlFromText(rawInput);
+  if (!extracted) return null;
+
+  let candidate = extracted;
   if (!/^https?:\/\//i.test(candidate)) {
     candidate = `https://${candidate}`;
   }
@@ -74,40 +119,41 @@ export function parseInstagramUrl(rawInput: string): {
     return null;
   }
 
-  // Matches /reel/ABC, /reels/ABC, /p/ABC, /tv/ABC, /username/reel/ABC, /username/p/ABC
   const segments = parsed.pathname.split("/").filter(Boolean);
-  if (segments.length < 2) return null;
+  if (segments.length === 0) return null;
 
-  const findSegment = (kinds: string[]) => {
-    for (let i = 0; i < segments.length - 1; i++) {
-      const seg = segments[i].toLowerCase();
-      if (kinds.includes(seg)) {
-        const next = segments[i + 1];
-        if (SHORTCODE_REGEX.test(next)) {
-          return { seg, shortcode: next };
-        }
+  // Handle Instagram mobile share URLs:
+  // /share/TOKEN or /share/reel/TOKEN or /share/p/TOKEN or /share/video/TOKEN
+  const shareIdx = segments.findIndex((s) => s.toLowerCase() === "share");
+  if (shareIdx !== -1 && segments.length > shareIdx + 1) {
+    const cleanPath = `/${segments.slice(shareIdx).join("/")}/`;
+    return {
+      shortcode: null,
+      normalizedUrl: `https://www.instagram.com${cleanPath}`,
+      kind: "share",
+      needsRedirect: true,
+    };
+  }
+
+  // Handle /reel/ABC, /reels/ABC, /p/ABC, /tv/ABC, /username/reel/ABC, /username/p/ABC
+  for (let i = 0; i < segments.length - 1; i++) {
+    const seg = segments[i].toLowerCase();
+    if (seg === "reel" || seg === "reels" || seg === "p" || seg === "tv") {
+      const next = segments[i + 1];
+      if (SHORTCODE_REGEX.test(next)) {
+        const kind = seg === "reels" ? "reel" : seg;
+        const canonicalPath = `/${kind}/${next}/`;
+        return {
+          shortcode: next,
+          normalizedUrl: `https://www.instagram.com${canonicalPath}`,
+          kind,
+          needsRedirect: false,
+        };
       }
     }
-    return null;
-  };
+  }
 
-  const match = findSegment(["reel", "reels", "p", "tv", "share"]);
-  if (!match) return null;
-
-  const kind =
-    match.seg === "reels"
-      ? "reel"
-      : match.seg === "p" || match.seg === "tv" || match.seg === "share"
-        ? match.seg
-        : "reel";
-
-  const canonicalPath = kind === "reel" ? `/reel/${match.shortcode}/` : `/${kind}/${match.shortcode}/`;
-
-  return {
-    shortcode: match.shortcode,
-    normalizedUrl: `https://www.instagram.com${canonicalPath}`,
-    kind,
-  };
+  return null;
 }
 
 /**
@@ -154,7 +200,6 @@ export function sanitizeFilename(name: string): string {
 
 export function decodeEscapedUrl(raw: string): string {
   try {
-    // Handle JSON string escapes (\u0026, \/, \\)
     return JSON.parse(`"${raw.replace(/"/g, '\\"')}"`);
   } catch {
     return raw
