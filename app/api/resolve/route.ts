@@ -57,7 +57,12 @@ function getOptionalCookie(): string | undefined {
   if (!/(?:^|;\s*)ds_user_id=/i.test(cookie)) {
     const sessionId = extractCookieValue(cookie, "sessionid");
     if (sessionId) {
-      const decoded = decodeURIComponent(sessionId);
+      let decoded = sessionId;
+      try {
+        decoded = decodeURIComponent(sessionId);
+      } catch {
+        // Use raw value if not valid percent-encoding
+      }
       const userIdPrefix = decoded.split(":")[0];
       if (/^\d{3,24}$/.test(userIdPrefix)) {
         cookie = `${cookie}; ds_user_id=${userIdPrefix}`;
@@ -758,13 +763,18 @@ interface StoriesExtractionResult {
   candidate: ExtractionCandidate | null;
   failureReason?: "no_cookie" | "auth_failed" | "no_stories" | "rate_limited" | "error";
   status?: number;
+  detail?: string;
 }
 
-function buildCookieHeaders(cookie: string, referer = "https://www.instagram.com/"): Record<string, string> {
+function buildCookieHeaders(
+  cookie: string,
+  referer = "https://www.instagram.com/",
+  appId = IG_APP_IDS[1]
+): Record<string, string> {
   const csrfToken = extractCookieValue(cookie, "csrftoken") || "RVDUooU5MYsBbS1CNN3CzVAuEP8oHB52";
   return {
     "User-Agent": DESKTOP_UA,
-    "X-IG-App-ID": IG_APP_IDS[1],
+    "X-IG-App-ID": appId,
     "X-ASBD-ID": "129477",
     "X-CSRFToken": csrfToken,
     "X-Requested-With": "XMLHttpRequest",
@@ -777,6 +787,14 @@ function buildCookieHeaders(cookie: string, referer = "https://www.instagram.com
     "Sec-Fetch-Mode": "cors",
     "Sec-Fetch-Site": "same-origin",
   };
+}
+
+function isLoginRequiredJson(json: Record<string, unknown>): boolean {
+  if (json.require_login === true) return true;
+  if (typeof json.message === "string" && /login_required|logged\s*in/i.test(json.message)) {
+    return true;
+  }
+  return false;
 }
 
 function parseStoryItems(
@@ -825,14 +843,18 @@ function parseStoryItems(
 }
 
 /**
- * Resolves an Instagram username to its numeric user ID via web_profile_info or profile HTML fallback.
+ * Resolves an Instagram username to its numeric user ID via web_profile_info, topsearch, or profile HTML fallback.
  */
 async function resolveUserId(
   username: string,
   cookie: string
-): Promise<{ userId: string | null; status?: number }> {
+): Promise<{ userId: string | null; status?: number; authError?: boolean; rateLimited?: boolean; detail: string }> {
   let lastStatus: number | undefined;
+  let authError = false;
+  let rateLimited = false;
+  const notes: string[] = [];
 
+  // 1. web_profile_info API
   try {
     const profileRes = await fetchWithTimeout(
       `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
@@ -840,20 +862,67 @@ async function resolveUserId(
       8000
     );
     lastStatus = profileRes.status;
+    notes.push(`profile:${profileRes.status}`);
+    if (profileRes.status === 401 || profileRes.status === 403) authError = true;
+    if (profileRes.status === 429) rateLimited = true;
     if (profileRes.ok) {
-      const profileJson = (await profileRes.json()) as Record<string, unknown>;
-      const userId = ((profileJson.data as Record<string, unknown> | undefined)?.user as
-        | Record<string, unknown>
-        | undefined)?.id;
-      if (typeof userId === "string" || typeof userId === "number") {
-        return { userId: String(userId), status: profileRes.status };
+      const text = await profileRes.text();
+      if (text.startsWith("{")) {
+        const profileJson = JSON.parse(text) as Record<string, unknown>;
+        if (isLoginRequiredJson(profileJson)) {
+          authError = true;
+        } else {
+          const userId = ((profileJson.data as Record<string, unknown> | undefined)?.user as
+            | Record<string, unknown>
+            | undefined)?.id;
+          if (typeof userId === "string" || typeof userId === "number") {
+            return { userId: String(userId), status: profileRes.status, detail: notes.join(",") };
+          }
+        }
+      } else {
+        authError = true;
       }
     }
   } catch {
-    // Fall through to HTML lookup
+    notes.push("profile:err");
   }
 
-  // Fallback: fetch profile HTML and read profile_id / profilePage_<ID>
+  // 2. topsearch API fallback (returns exact user.pk for username)
+  try {
+    const searchRes = await fetchWithTimeout(
+      `https://www.instagram.com/web/search/topsearch/?context=blended&query=${encodeURIComponent(username)}`,
+      { headers: buildCookieHeaders(cookie, "https://www.instagram.com/") },
+      8000
+    );
+    lastStatus = searchRes.status;
+    notes.push(`search:${searchRes.status}`);
+    if (searchRes.status === 401 || searchRes.status === 403) authError = true;
+    if (searchRes.status === 429) rateLimited = true;
+    if (searchRes.ok) {
+      const text = await searchRes.text();
+      if (text.startsWith("{")) {
+        const json = JSON.parse(text) as Record<string, unknown>;
+        if (isLoginRequiredJson(json)) {
+          authError = true;
+        } else {
+          const users = Array.isArray(json.users) ? (json.users as Array<Record<string, unknown>>) : [];
+          const lower = username.toLowerCase();
+          const match = users.find((entry) => {
+            const u = entry.user as Record<string, unknown> | undefined;
+            return typeof u?.username === "string" && u.username.toLowerCase() === lower;
+          });
+          const pk = (match?.user as Record<string, unknown> | undefined)?.pk;
+          if (typeof pk === "string" || typeof pk === "number") {
+            return { userId: String(pk), status: searchRes.status, detail: notes.join(",") };
+          }
+        }
+      }
+    }
+  } catch {
+    notes.push("search:err");
+  }
+
+  // 3. Profile HTML fallback
   try {
     const htmlRes = await fetchWithTimeout(
       `https://www.instagram.com/${encodeURIComponent(username)}/`,
@@ -868,24 +937,34 @@ async function resolveUserId(
       },
       8000
     );
+    notes.push(`html:${htmlRes.status}`);
+    if (htmlRes.status === 429) rateLimited = true;
     if (htmlRes.ok) {
       const html = await htmlRes.text();
       const idMatch =
         html.match(/"profile_id":"(\d{3,24})"/) ||
+        html.match(/\\"profile_id\\":\\"(\d{3,24})\\"/) ||
         html.match(/"profilePage_(\d{3,24})"/) ||
         html.match(/instagram:\/\/user\?username=[^"'&]+&amp;id=(\d{3,24})/i) ||
+        html.match(/"target_id":"(\d{3,24})"/) ||
         html.match(/"user_id":"(\d{3,24})"/);
       if (idMatch?.[1]) {
-        return { userId: idMatch[1], status: htmlRes.status };
+        return { userId: idMatch[1], status: htmlRes.status, detail: notes.join(",") };
       }
     } else if (!lastStatus) {
       lastStatus = htmlRes.status;
     }
   } catch {
-    // ignore
+    notes.push("html:err");
   }
 
-  return { userId: null, status: lastStatus };
+  return {
+    userId: null,
+    status: lastStatus,
+    authError,
+    rateLimited,
+    detail: notes.join(","),
+  };
 }
 
 /**
@@ -903,34 +982,48 @@ async function tryStoriesExtraction(
     let sawAuthError = false;
     let sawRateLimit = false;
     let lastStatus: number | undefined;
+    const notes: string[] = [];
     const isHighlight = storyUsername === "highlights" && Boolean(storyId);
 
     // 1. Direct media PK lookup when a numeric story ID is present
     if (!isHighlight && storyId && /^\d{5,32}$/.test(storyId)) {
-      try {
-        const mediaRes = await fetchWithTimeout(
-          `https://www.instagram.com/api/v1/media/${encodeURIComponent(storyId)}/info/`,
-          { headers: buildCookieHeaders(cookie, normalizedUrl) },
-          8000
-        );
-        lastStatus = mediaRes.status;
-        if (mediaRes.status === 401 || mediaRes.status === 403) sawAuthError = true;
-        if (mediaRes.status === 429) sawRateLimit = true;
-        if (mediaRes.ok) {
-          const text = await mediaRes.text();
-          if (text.startsWith("{")) {
-            const json = JSON.parse(text) as Record<string, unknown>;
-            const items = Array.isArray(json.items)
-              ? (json.items as Array<Record<string, unknown>>)
-              : [];
-            if (items[0]) {
-              const candidate = parseMediaObject(items[0], storyId, "stories");
-              if (candidate) return { candidate };
+      const mediaEndpoints = [
+        `https://www.instagram.com/api/v1/media/${encodeURIComponent(storyId)}/info/`,
+        `https://i.instagram.com/api/v1/media/${encodeURIComponent(storyId)}/info/`,
+      ];
+      for (const endpoint of mediaEndpoints) {
+        try {
+          const mediaRes = await fetchWithTimeout(
+            endpoint,
+            { headers: buildCookieHeaders(cookie, normalizedUrl) },
+            8000
+          );
+          lastStatus = mediaRes.status;
+          notes.push(`media:${mediaRes.status}`);
+          if (mediaRes.status === 401 || mediaRes.status === 403) sawAuthError = true;
+          if (mediaRes.status === 429) sawRateLimit = true;
+          if (mediaRes.ok) {
+            const text = await mediaRes.text();
+            if (text.startsWith("{")) {
+              const json = JSON.parse(text) as Record<string, unknown>;
+              if (isLoginRequiredJson(json)) {
+                sawAuthError = true;
+                continue;
+              }
+              const items = Array.isArray(json.items)
+                ? (json.items as Array<Record<string, unknown>>)
+                : [];
+              if (items[0]) {
+                const candidate = parseMediaObject(items[0], storyId, "stories");
+                if (candidate) return { candidate };
+              }
+            } else {
+              sawAuthError = true;
             }
           }
+        } catch {
+          notes.push("media:err");
         }
-      } catch {
-        // Fall through to reels_media
       }
     }
 
@@ -939,58 +1032,81 @@ async function tryStoriesExtraction(
     if (isHighlight && storyId) {
       reelId = `highlight:${storyId}`;
     } else if (storyUsername && storyUsername !== "highlights") {
-      const { userId, status } = await resolveUserId(storyUsername, cookie);
-      if (status) lastStatus = status;
-      if (status === 401 || status === 403) sawAuthError = true;
-      if (status === 429) sawRateLimit = true;
-      if (userId) reelId = userId;
+      const uidRes = await resolveUserId(storyUsername, cookie);
+      if (uidRes.detail) notes.push(uidRes.detail);
+      if (uidRes.status) lastStatus = uidRes.status;
+      if (uidRes.authError) sawAuthError = true;
+      if (uidRes.rateLimited) sawRateLimit = true;
+      if (uidRes.userId) reelId = uidRes.userId;
     }
 
     if (reelId) {
-      try {
-        const storiesRes = await fetchWithTimeout(
-          `https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=${encodeURIComponent(reelId)}`,
-          { headers: buildCookieHeaders(cookie, normalizedUrl) },
-          8000
-        );
-        lastStatus = storiesRes.status;
-        if (storiesRes.status === 401 || storiesRes.status === 403) sawAuthError = true;
-        if (storiesRes.status === 429) sawRateLimit = true;
+      const reelsEndpoints = [
+        `https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=${encodeURIComponent(reelId)}`,
+        `https://i.instagram.com/api/v1/feed/reels_media/?reel_ids=${encodeURIComponent(reelId)}`,
+      ];
+      for (const endpoint of reelsEndpoints) {
+        for (const appId of IG_APP_IDS) {
+          try {
+            const storiesRes = await fetchWithTimeout(
+              endpoint,
+              { headers: buildCookieHeaders(cookie, normalizedUrl, appId) },
+              8000
+            );
+            lastStatus = storiesRes.status;
+            notes.push(`reels:${storiesRes.status}`);
+            if (storiesRes.status === 401 || storiesRes.status === 403) sawAuthError = true;
+            if (storiesRes.status === 429) sawRateLimit = true;
 
-        if (storiesRes.ok) {
-          const text = await storiesRes.text();
-          if (text.startsWith("{")) {
-            const storiesJson = JSON.parse(text) as Record<string, unknown>;
-            const reels = storiesJson.reels as Record<string, unknown> | undefined;
-            const userReel = (reels?.[reelId] ?? Object.values(reels || {})[0]) as
-              | Record<string, unknown>
-              | undefined;
-            const rawItems = Array.isArray(userReel?.items)
-              ? (userReel.items as Array<Record<string, unknown>>)
-              : [];
-            const mediaItems = parseStoryItems(rawItems, isHighlight ? undefined : storyId);
+            if (storiesRes.ok) {
+              const text = await storiesRes.text();
+              if (text.startsWith("{")) {
+                const storiesJson = JSON.parse(text) as Record<string, unknown>;
+                if (isLoginRequiredJson(storiesJson)) {
+                  sawAuthError = true;
+                  continue;
+                }
+                // Support BOTH { reels: { id: { items } } } AND { reels_media: [ { id, items } ] }
+                const reelsMap = storiesJson.reels as Record<string, unknown> | undefined;
+                const reelsArr = Array.isArray(storiesJson.reels_media)
+                  ? (storiesJson.reels_media as Array<Record<string, unknown>>)
+                  : [];
+                const userReel = (reelsMap?.[reelId] ??
+                  Object.values(reelsMap || {})[0] ??
+                  reelsArr.find((r) => String(r.id) === reelId) ??
+                  reelsArr[0]) as Record<string, unknown> | undefined;
+                const rawItems = Array.isArray(userReel?.items)
+                  ? (userReel.items as Array<Record<string, unknown>>)
+                  : [];
+                const mediaItems = parseStoryItems(rawItems, isHighlight ? undefined : storyId);
 
-            if (mediaItems.length > 0) {
-              return {
-                candidate: {
-                  title: isHighlight
-                    ? `Highlight ${storyId}`
-                    : `Stories by @${storyUsername}`,
-                  author: isHighlight ? null : (storyUsername ?? null),
-                  thumbnail: mediaItems[0].thumbnail ?? null,
-                  mediaItems,
-                  source: "stories",
-                  isComplete: true,
-                },
-              };
+                if (mediaItems.length > 0) {
+                  return {
+                    candidate: {
+                      title: isHighlight
+                        ? `Highlight ${storyId}`
+                        : `Stories by @${storyUsername}`,
+                      author: isHighlight ? null : (storyUsername ?? null),
+                      thumbnail: mediaItems[0].thumbnail ?? null,
+                      mediaItems,
+                      source: "stories",
+                      isComplete: true,
+                    },
+                  };
+                }
+                return {
+                  candidate: null,
+                  failureReason: "no_stories",
+                  status: storiesRes.status,
+                  detail: notes.join(", "),
+                };
+              }
+              sawAuthError = true;
             }
-            return { candidate: null, failureReason: "no_stories", status: storiesRes.status };
+          } catch {
+            notes.push("reels:err");
           }
-          // Non-JSON HTML (likely login redirect) means the session cookie is invalid/expired
-          sawAuthError = true;
         }
-      } catch {
-        // Fall through to yt-dlp
       }
     }
 
@@ -998,9 +1114,10 @@ async function tryStoriesExtraction(
     const ytdlp = await tryYtDlpExtraction(normalizedUrl, storyId || storyUsername || "story");
     if (ytdlp && ytdlp.mediaItems.length > 0) return { candidate: ytdlp };
 
-    if (sawRateLimit) return { candidate: null, failureReason: "rate_limited", status: 429 };
-    if (sawAuthError) return { candidate: null, failureReason: "auth_failed", status: lastStatus };
-    return { candidate: null, failureReason: "error", status: lastStatus };
+    const detail = notes.slice(0, 6).join(", ");
+    if (sawRateLimit) return { candidate: null, failureReason: "rate_limited", status: 429, detail };
+    if (sawAuthError) return { candidate: null, failureReason: "auth_failed", status: lastStatus, detail };
+    return { candidate: null, failureReason: "error", status: lastStatus, detail };
   }
 
   // No cookie configured: try optional yt-dlp if installed locally
@@ -1503,11 +1620,12 @@ export async function POST(req: NextRequest) {
 
   // Handle Instagram Stories & Highlights explicitly
   if (parsed.kind === "story") {
-    const { candidate: storyResult, failureReason } = await tryStoriesExtraction(
+    const { candidate: storyResult, failureReason, detail } = await tryStoriesExtraction(
       parsed.storyUsername,
       parsed.storyId,
       parsed.normalizedUrl
     );
+    const suffix = detail ? ` (${detail})` : "";
     if (storyResult && storyResult.mediaItems.length > 0) {
       return NextResponse.json<ResolveResponse>({
         ok: true,
@@ -1538,8 +1656,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json<ResolveResponse>(
         {
           ok: false,
-          error:
-            "Your INSTAGRAM_COOKIE session was rejected or expired by Instagram. Copy a fresh sessionid cookie from your browser, update INSTAGRAM_COOKIE in Vercel, and redeploy.",
+          error: `Your INSTAGRAM_COOKIE session was rejected or expired by Instagram. Copy a fresh sessionid cookie from your browser, update INSTAGRAM_COOKIE in Vercel, and redeploy.${suffix}`,
           code: "PRIVATE_OR_RESTRICTED",
         },
         { status: 403 }
@@ -1562,8 +1679,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json<ResolveResponse>(
         {
           ok: false,
-          error:
-            "Instagram temporarily rate-limited Story requests. Wait a few minutes and try again.",
+          error: `Instagram temporarily rate-limited Story requests. Wait a few minutes and try again.${suffix}`,
           code: "RATE_LIMITED",
         },
         { status: 429 }
@@ -1573,8 +1689,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json<ResolveResponse>(
       {
         ok: false,
-        error:
-          "Could not load this Instagram Story right now. Make sure the account is public or you follow it, and that your INSTAGRAM_COOKIE is still active.",
+        error: `Could not load this Instagram Story right now. Make sure the account is public or you follow it, and that your INSTAGRAM_COOKIE is still active.${suffix}`,
         code: "EXTRACTION_FAILED",
       },
       { status: 422 }
