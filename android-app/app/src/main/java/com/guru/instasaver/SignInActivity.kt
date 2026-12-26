@@ -2,6 +2,7 @@ package com.guru.instasaver
 
 import android.annotation.SuppressLint
 import android.os.Bundle
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -9,6 +10,8 @@ import android.webkit.WebViewClient
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 
 /**
  * Optional on-device Instagram sign-in used ONLY for Stories/Highlights.
@@ -23,6 +26,13 @@ class SignInActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_sign_in)
+
+        val rootSignIn = findViewById<View>(R.id.rootSignIn)
+        ViewCompat.setOnApplyWindowInsetsListener(rootSignIn) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
 
         sessionStore = SessionStore(this)
         webView = findViewById(R.id.webViewLogin)
